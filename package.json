@@ -1,0 +1,13 @@
+{
+  "name": "erangel-3d-fullstack",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full-stack 3D PUBG-style Battle Royale using JoltPhysics.js, Recast Navigation WASM, EffekseerForWebGL, Three.js, Express, and Socket.IO",
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "start:server": "npm start --prefix server",
+    "start:client": "npm run dev --prefix client",
+    "build:client": "npm run build --prefix client"
+  },
+  "type": "module"
+}
