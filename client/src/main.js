@@ -26,13 +26,12 @@ scene.background = new THREE.Color(0x9dc2dc);
 scene.fog = new THREE.FogExp2(0xb2cddb, 0.0046);
 
 const camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.1, 520);
+scene.add(camera);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.shadowMap.enabled = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.08;
 document.body.appendChild(renderer.domElement);
@@ -110,20 +109,7 @@ sun.shadow.camera.bottom = -120;
 scene.add(sun);
 
 // ===== VERTEX-COLORED ERANGEL TERRAIN =====
-// First-person 3D weapon viewmodel
-const vmGroup = new THREE.Group();
-const vmBody = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.12, 0.56), new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.65, roughness: 0.4 }));
-const vmBarrel = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.045, 0.38), new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.85, roughness: 0.3 }));
-vmBarrel.position.set(0, 0.04, -0.36);
-const vmStock = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.08, 0.24), new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.72 }));
-vmStock.position.set(0, -0.02, 0.1);
-const vmFlash = new THREE.PointLight(0xffdd66, 0, 7);
-vmFlash.position.set(0, 0.05, -0.65);
-vmGroup.add(vmBody, vmBarrel, vmStock, vmFlash);
-vmGroup.position.set(0.28, -0.24, -0.46);
-camera.add(vmGroup);
 
-// Multi-biome heightfield terrain with crater deformation
 const craters = [];
 const terGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 96, 96);
 terGeo.rotateX(-Math.PI / 2);
@@ -162,7 +148,6 @@ function rebuildTerrain() {
   }
   terGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   pa.needsUpdate = true;
-  ca.needsUpdate = true;
   terGeo.computeVertexNormals();
 }
 rebuildTerrain();
@@ -212,138 +197,6 @@ redZoneRing.visible = false;
 scene.add(redZoneRing);
 
 // VFX Manager (with real EffekseerForWebGL hook)
-// Ocean water plane
-const ocean = new THREE.Mesh(
-  new THREE.PlaneGeometry(800, 800),
-  new THREE.MeshStandardMaterial({ color: 0x0c4a6e, roughness: 0.25, metalness: 0.2, transparent: true, opacity: 0.88 })
-);
-ocean.rotation.x = -Math.PI / 2;
-ocean.position.y = -0.35;
-scene.add(ocean);
-
-// Compounds / Buildings / Sandbags / Trees / Rocks
-const compounds = [
-  { x: 0, z: 0 }, { x: -46, z: -36 }, { x: 48, z: -32 },
-  { x: -42, z: 44 }, { x: 44, z: 42 }, { x: 0, z: -60 }
-];
-const matConcrete = new THREE.MeshStandardMaterial({ map: makeNoiseTex('#9ca3af', '#4b5563', '#d1d5db', 128, 3), roughness: 0.9 });
-const matBrick = new THREE.MeshStandardMaterial({ map: makeBrickTex(), roughness: 0.86 });
-const matRoof = new THREE.MeshStandardMaterial({ map: makeNoiseTex('#3b4656', '#1e293b', '#64748b', 128, 3), roughness: 0.82 });
-const matSandbag = new THREE.MeshStandardMaterial({ map: makeNoiseTex('#a89370', '#6b5c43', '#cfc0a0', 64, 2), roughness: 0.95 });
-const matTrunk = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.9 });
-const matLeaf = new THREE.MeshStandardMaterial({ color: 0x2d5a27, roughness: 0.88 });
-const matRock = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.9 });
-
-function addBox(x, baseY, z, w, h, d, mat) {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-  m.position.set(x, baseY + h / 2, z);
-  m.castShadow = true; m.receiveShadow = true;
-  scene.add(m);
-}
-
-compounds.forEach(cp => {
-  const by = Math.max(0.4, sampleTerrainHeight(cp.x, cp.z, craters));
-  addBox(cp.x, by - 0.2, cp.z, 10, 0.4, 9, matConcrete);
-  addBox(cp.x, by, cp.z - 4.3, 10, 3.6, 0.4, matBrick);
-  addBox(cp.x - 4.8, by, cp.z, 0.4, 3.6, 9, matBrick);
-  addBox(cp.x + 4.8, by, cp.z, 0.4, 3.6, 9, matBrick);
-  addBox(cp.x - 3.1, by, cp.z + 4.3, 3.8, 3.6, 0.4, matBrick);
-  addBox(cp.x + 3.1, by, cp.z + 4.3, 3.8, 3.6, 0.4, matBrick);
-  addBox(cp.x, by + 3.6, cp.z, 10.8, 0.45, 9.8, matRoof);
-  addBox(cp.x, by, cp.z + 8.0, 4.2, 1.05, 0.8, matSandbag);
-});
-
-// Pine trees & rocks (deterministic seeded scatter so all clients match!)
-let seed = 42;
-const srand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
-for (let i = 0; i < 64; i++) {
-  const a = srand() * Math.PI * 2;
-  const d = 14 + srand() * (WORLD_HALF - 26);
-  const tx = Math.cos(a) * d, tz = Math.sin(a) * d;
-  if (compounds.some(c => Math.hypot(tx - c.x, tz - c.z) < 12)) continue;
-  const ty = sampleTerrainHeight(tx, tz, craters);
-  if (ty < 0.3) continue;
-  const s = 0.85 + srand() * 0.65;
-  const tg = new THREE.Group();
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.28 * s, 0.42 * s, 3.2 * s, 6), matTrunk);
-  trunk.position.y = 1.6 * s; trunk.castShadow = true;
-  const c1 = new THREE.Mesh(new THREE.ConeGeometry(2.1 * s, 3.6 * s, 7), matLeaf);
-  c1.position.y = 3.8 * s; c1.castShadow = true;
-  const c2 = new THREE.Mesh(new THREE.ConeGeometry(1.5 * s, 3.0 * s, 7), matLeaf);
-  c2.position.y = 5.6 * s; c2.castShadow = true;
-  tg.add(trunk, c1, c2);
-  tg.position.set(tx, ty - 0.1, tz);
-  scene.add(tg);
-}
-for (let i = 0; i < 24; i++) {
-  const rx = (srand() - 0.5) * 180, rz = (srand() - 0.5) * 180;
-  const ry = sampleTerrainHeight(rx, rz, craters);
-  if (ry < 0.2 || compounds.some(c => Math.hypot(rx - c.x, rz - c.z) < 11)) continue;
-  const rad = 1.6 + srand() * 1.4;
-  const rk = new THREE.Mesh(new THREE.DodecahedronGeometry(rad, 0), matRock);
-  rk.position.set(rx, ry + rad * 0.4, rz);
-  rk.castShadow = true; rk.receiveShadow = true; scene.add(rk);
-}
-
-// Instanced grass tufts
-const grassGeo = new THREE.ConeGeometry(0.18, 0.72, 4);
-grassGeo.translate(0, 0.36, 0);
-const grassInst = new THREE.InstancedMesh(grassGeo, new THREE.MeshStandardMaterial({ color: 0x3f6212, roughness: 0.95 }), 260);
-const dummy = new THREE.Object3D();
-for (let i = 0; i < 260; i++) {
-  const gx = (srand() - 0.5) * 185, gz = (srand() - 0.5) * 185;
-  const gy = sampleTerrainHeight(gx, gz, craters);
-  if (gy < 0.4) dummy.position.set(0, -40, 0);
-  else {
-    dummy.position.set(gx, gy - 0.05, gz);
-    dummy.rotation.y = srand() * Math.PI;
-    const sc = 0.7 + srand() * 0.85;
-    dummy.scale.set(sc, sc, sc);
-  }
-  dummy.updateMatrix();
-  grassInst.setMatrixAt(i, dummy.matrix);
-}
-scene.add(grassInst);
-
-// Blue zone cylinder wall
-const zoneWall = new THREE.Mesh(
-  new THREE.CylinderGeometry(1, 1, 90, 64, 1, true),
-  new THREE.MeshBasicMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false })
-);
-scene.add(zoneWall);
-
-// Articulated 3D Soldier Model (replaces red capsule!)
-function createSoldierMesh(isBot) {
-  const g = new THREE.Group();
-  const matPants = new THREE.MeshStandardMaterial({ color: 0x2c302e, roughness: 0.88 });
-  const matShirt = new THREE.MeshStandardMaterial({ color: isBot ? 0x7c2d12 : 0x1d4ed8, roughness: 0.8 });
-  const matVest = new THREE.MeshStandardMaterial({ color: 0x1f2421, roughness: 0.72 });
-  const matSkin = new THREE.MeshStandardMaterial({ color: 0xdcb392, roughness: 0.7 });
-  const matHelm = new THREE.MeshStandardMaterial({ color: isBot ? 0x451a03 : 0x1e3a8a, roughness: 0.65 });
-
-  const lLeg = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.76, 0.22), matPants);
-  lLeg.position.set(-0.14, 0.38, 0); lLeg.castShadow = true;
-  const rLeg = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.76, 0.22), matPants);
-  rLeg.position.set(0.14, 0.38, 0); rLeg.castShadow = true;
-  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.66, 0.3), matShirt);
-  torso.position.set(0, 1.09, 0); torso.castShadow = true;
-  const vest = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.46, 0.34), matVest);
-  vest.position.set(0, 1.12, 0);
-  const pack = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.46, 0.2), new THREE.MeshStandardMaterial({ color: 0x4b4232, roughness: 0.9 }));
-  pack.position.set(0, 1.14, 0.25);
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.36, 0.34), matSkin);
-  head.position.set(0, 1.62, 0); head.castShadow = true;
-  const helm = new THREE.Mesh(new THREE.BoxGeometry(0.39, 0.21, 0.39), matHelm);
-  helm.position.set(0, 1.78, 0);
-  const gun = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.66), new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.75, roughness: 0.35 }));
-  gun.position.set(0.28, 1.15, -0.35);
-
-  g.add(lLeg, rLeg, torso, vest, pack, head, helm, gun);
-  g.userData = { lLeg, rLeg };
-  scene.add(g);
-  return g;
-}
-
 const vfx = new VFXManager(renderer, scene);
 
 // Dynamic entity pools
@@ -441,10 +294,6 @@ function lockPointer() {
 }
 
 window.addEventListener('contextmenu', e => e.preventDefault());
-
-let recoil = 0;
-let walkCycle = 0;
-let lastZone = { x: 0, z: 0, r: 118, tx: 0, tz: 0, tr: 60 };
 
 window.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
@@ -1050,10 +899,6 @@ socket.on('snapshot', snap => {
   if (snap.vehicles) syncVehicles(snap.vehicles);
 
   // Players & Bots
-  lastZone = snap.zone || lastZone;
-  zoneWall.position.set(lastZone.x, 25, lastZone.z);
-  zoneWall.scale.set(Math.max(1, lastZone.r), 1, Math.max(1, lastZone.r));
-
   let aliveCount = 0;
   const seen = new Set();
   for (const p of snap.players) {
@@ -1085,7 +930,6 @@ socket.on('snapshot', snap => {
     rig.setWeapon(p.weapon || 'm416');
     rig.setGear(p.helmLv, p.vestLv, p.bagLv);
   }
-  document.getElementById('aliveNum').textContent = aliveCount;
   for (const [id, rig] of remoteRigs) {
     if (!seen.has(id)) { scene.remove(rig.root); remoteRigs.delete(id); }
   }
@@ -1107,20 +951,6 @@ socket.on('snapshot', snap => {
   }
 });
 
-function renderMinimap() {
-  const mc = document.getElementById('miniCanvas').getContext('2d');
-  const S = 160, sc = S / WORLD_SIZE;
-  mc.fillStyle = '#0c4a6e'; mc.fillRect(0, 0, S, S);
-  mc.fillStyle = '#4d6134';
-  mc.beginPath(); mc.arc(S / 2, S / 2, (WORLD_HALF * 0.9) * sc, 0, Math.PI * 2); mc.fill();
-  mc.fillStyle = '#9ca3af';
-  compounds.forEach(c => mc.fillRect((c.x + WORLD_HALF) * sc - 3, (c.z + WORLD_HALF) * sc - 3, 6, 6));
-  mc.strokeStyle = '#38bdf8'; mc.lineWidth = 2;
-  mc.beginPath(); mc.arc((lastZone.x + WORLD_HALF) * sc, (lastZone.z + WORLD_HALF) * sc, Math.max(0, lastZone.r * sc), 0, Math.PI * 2); mc.stroke();
-  mc.fillStyle = '#fde047';
-  mc.beginPath(); mc.arc((playerState.x + WORLD_HALF) * sc, (playerState.z + WORLD_HALF) * sc, 3.5, 0, Math.PI * 2); mc.fill();
-}
-
 // ===== MAIN GAME LOOP =====
 let lastTime = performance.now();
 function loop(now) {
@@ -1136,19 +966,10 @@ function loop(now) {
   });
   waterMesh.position.y = WATER_LEVEL + Math.sin(gameTime * 1.4) * 0.06;
 
-  const gnd = sampleTerrainHeight(playerState.x, playerState.z, craters);
-  if (keys[' '] && playerState.y <= gnd + 0.1) playerState.vy = 6.8;
-  playerState.vy -= 18 * dt;
-  playerState.y += playerState.vy * dt;
-  if (playerState.y < gnd) { playerState.y = gnd; playerState.vy = 0; }
-
-  recoil = Math.max(0, recoil - dt * 0.35);
   // Gently bob loot items
   for (const [, m] of lootMeshes) {
     if (m.userData.core) m.userData.core.rotation.y += dt * 1.25;
   }
-  vmGroup.position.y = -0.24 + Math.sin(walkCycle) * 0.012;
-  vmGroup.position.z = -0.46 + recoil * 0.7;
 
   // Red smoke beacons on landed airdrops
   redSmokeTimer -= dt;
@@ -1416,7 +1237,6 @@ function loop(now) {
 
   renderer.render(scene, camera);
   vfx.update(dt, camera);
-  renderMinimap();
 }
 
 requestAnimationFrame(loop);
