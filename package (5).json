@@ -1,0 +1,16 @@
+{
+  "name": "erangel-3d-server",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "jolt-physics": "^1.0.0",
+    "recast-navigation": "^0.38.0",
+    "socket.io": "^4.8.1"
+  }
+}
