@@ -66,7 +66,7 @@ const match = {
   airdropPlane: null,
   airdropTimer: 36,
   airdropSpawned: false,
-  redZoneTimer: 48,
+  redZoneTimer: 120,
   redZone: null,
   players: new Map(),
   loot: new Map(),
@@ -123,7 +123,7 @@ function makePlayer(id, name, isBot, x, y, z) {
       nextShot: 0,
       strafeDir: 1,
       strafeTimer: 0,
-      grenadeCd: 8 + Math.random() * 10,
+      grenadeCd: 38 + Math.random() * 32,
       skill: 0.48 + Math.random() * 0.36
     } : null
   };
@@ -241,7 +241,7 @@ function resetMatch(startNow = false) {
   match.airdropPlane = null;
   match.airdropTimer = 34 + Math.random() * 14;
   match.airdropSpawned = false;
-  match.redZoneTimer = 42 + Math.random() * 16;
+  match.redZoneTimer = 120 + Math.random() * 30;
   match.redZone = null;
 
   physics.clearGrenades();
@@ -1075,8 +1075,8 @@ function updateBots(dt) {
 
       // Throw frag occasionally
       bot.ai.grenadeCd -= dt;
-      if (bot.ai.grenadeCd <= 0 && bestD > 12 && bestD < 32 && bot.inv.throwables.frag > 0 && Math.random() < 0.25) {
-        bot.ai.grenadeCd = 16;
+      if (bot.ai.grenadeCd <= 0 && bestD > 14 && bestD < 28 && bot.inv.throwables.frag > 0 && Math.random() < 0.06) {
+        bot.ai.grenadeCd = 55;
         const dist = Math.hypot(dx, dz) || 1;
         throwGrenadeItem(
           bot,
@@ -1290,10 +1290,10 @@ function tick(dt) {
         z: z.z + Math.sin(ang) * rad,
         r: 22,
         warn: 6.5,
-        duration: 12,
-        nextShell: 0.8
+        duration: 8,
+        nextShell: 1.6
       };
-      match.redZoneTimer = 58 + Math.random() * 20;
+      match.redZoneTimer = 135 + Math.random() * 35;
       io.emit('red_zone', { x: match.redZone.x, z: match.redZone.z, r: match.redZone.r, active: true });
     }
     if (match.redZone) {
@@ -1304,13 +1304,13 @@ function tick(dt) {
         rz.duration -= dt;
         rz.nextShell -= dt;
         if (rz.nextShell <= 0) {
-          rz.nextShell = 1.0 + Math.random() * 0.6;
+          rz.nextShell = 1.8 + Math.random() * 0.8;
           const a = Math.random() * Math.PI * 2;
           const d = Math.random() * rz.r;
           const sx = rz.x + Math.cos(a) * d;
           const sz = rz.z + Math.sin(a) * d;
           const sy = sampleTerrainHeight(sx, sz, match.craters);
-          detonateExplosion(sx, sy, sz, 11, 105, null, 'RED ZONE', true);
+          detonateExplosion(sx, sy, sz, 11, 105, null, 'RED ZONE', false);
         }
         if (rz.duration <= 0) {
           match.redZone = null;

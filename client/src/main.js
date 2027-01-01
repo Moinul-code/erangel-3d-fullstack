@@ -29,7 +29,7 @@ scene.fog = new THREE.FogExp2(0xb2cddb, 0.0046);
 const camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.1, 520);
 scene.add(camera);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -152,11 +152,11 @@ scene.add(new THREE.HemisphereLight(0xdff0ff, 0x515b38, 0.88));
 const sun = new THREE.DirectionalLight(0xfff1d0, 1.25);
 sun.position.set(85, 135, 65);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.set(1024, 1024);
 sun.shadow.bias = -0.0005;
 sun.shadow.normalBias = 0.035;
 const SHADOW_HALF = 85;
-const SHADOW_RES = 2048;
+const SHADOW_RES = 1024;
 sun.shadow.camera.near = 10;
 sun.shadow.camera.far = 260;
 sun.shadow.camera.left = -SHADOW_HALF;
@@ -168,11 +168,15 @@ scene.add(sun.target);
 
 // Pre-allocated scratch objects (zero GC pressure in loop)
 const _scratchColor = new THREE.Color();
+const _roadScratch = new THREE.Color();
+let _lastShadowX = 1e9, _lastShadowZ = 1e9;
 const _shadowOffset = SUN_DIR.clone().multiplyScalar(110);
 function updateSunShadowSnap(focusX, focusZ) {
+  if (Math.abs(focusX - _lastShadowX) < 0.75 && Math.abs(focusZ - _lastShadowZ) < 0.75) return;
   const texelWorld = (SHADOW_HALF * 2) / SHADOW_RES;
   const sx = Math.floor(focusX / texelWorld) * texelWorld;
   const sz = Math.floor(focusZ / texelWorld) * texelWorld;
+  _lastShadowX = sx; _lastShadowZ = sz;
   sun.target.position.set(sx, 0, sz);
   sun.position.set(sx + _shadowOffset.x, _shadowOffset.y, sz + _shadowOffset.z);
   sun.target.updateMatrixWorld();
@@ -194,14 +198,14 @@ const terrain = new THREE.Mesh(terGeo, terMat);
 terrain.receiveShadow = true;
 scene.add(terrain);
 
-const BIOME_WET_SAND   = new THREE.Color(0x7a7158);
-const BIOME_DRY_SAND   = new THREE.Color(0xc4b383);
+const BIOME_WET_SAND = new THREE.Color(0x7a7158);
+const BIOME_DRY_SAND = new THREE.Color(0xc4b383);
 const BIOME_GRASS_DARK = new THREE.Color(0x4b6330);
 const BIOME_GRASS_WARM = new THREE.Color(0x6e7d40);
-const BIOME_ROAD       = new THREE.Color(0x887d68);
-const BIOME_ROAD_RUT   = new THREE.Color(0x6b6456);
-const BIOME_CLIFF      = new THREE.Color(0x696d65);
-const BIOME_SCORCH     = new THREE.Color(0x2d2926);
+const BIOME_ROAD = new THREE.Color(0x887d68);
+const BIOME_ROAD_RUT = new THREE.Color(0x6b6456);
+const BIOME_CLIFF = new THREE.Color(0x696d65);
+const BIOME_SCORCH = new THREE.Color(0x2d2926);
 
 function rebuildTerrain() {
   const pa = terGeo.attributes.position;
@@ -237,8 +241,8 @@ function rebuildTerrain() {
 
     // Worn dirt roads
     if (road > 0.08 && y > WATER_LEVEL + 0.35) {
-      const roadShade = BIOME_ROAD.clone().lerp(BIOME_ROAD_RUT, road * 0.45);
-      c.lerp(roadShade, Math.min(1, road * 1.15));
+      _roadScratch.copy(BIOME_ROAD).lerp(BIOME_ROAD_RUT, road * 0.45);
+      c.lerp(_roadScratch, Math.min(1, road * 1.15));
     }
 
     // Scorched blast craters
@@ -260,6 +264,33 @@ function rebuildTerrain() {
   terGeo.computeVertexNormals();
 }
 rebuildTerrain();
+
+function applyCraterToTerrain(cr) {
+  const pa = terGeo.attributes.position;
+  const ca = terGeo.attributes.color;
+  if (!ca) { rebuildTerrain(); return; }
+  const rPad = cr.r * 1.25;
+  let dirty = false;
+  for (let i = 0; i < pa.count; i++) {
+    const x = pa.getX(i);
+    if (Math.abs(x - cr.x) > rPad) continue;
+    const z = pa.getZ(i);
+    if (Math.abs(z - cr.z) > rPad) continue;
+    const d = Math.hypot(x - cr.x, z - cr.z);
+    if (d < rPad) {
+      pa.setY(i, sampleTerrainHeight(x, z, craters));
+      const scorchT = Math.pow(Math.max(0, 1 - d / rPad), 1.4) * 0.85;
+      _scratchColor.fromBufferAttribute(ca, i).lerp(BIOME_SCORCH, scorchT);
+      ca.setXYZ(i, _scratchColor.r, _scratchColor.g, _scratchColor.b);
+      dirty = true;
+    }
+  }
+  if (dirty) {
+    pa.needsUpdate = true;
+    ca.needsUpdate = true;
+    terGeo.computeVertexNormals();
+  }
+}
 
 // Ocean water plane
 const waterMesh = new THREE.Mesh(
@@ -908,7 +939,7 @@ socket.on('explosion', ({ x, y, z, radius, crater }) => {
   audio.playExplosion(dist);
   vfx.spawnExplosion(THREE, x, y, z, radius || 10);
   if (dist < 28) shakeAmt = Math.min(0.22, shakeAmt + (1 - dist / 28) * 0.16);
-  if (crater) { craters.push(crater); rebuildTerrain(); }
+  if (crater) { craters.push(crater); applyCraterToTerrain(crater); }
 });
 
 socket.on('smoke_deployed', ({ x, y, z, r, life }) => {
