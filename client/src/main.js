@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { io } from 'socket.io-client';
 import {
-  WORLD_SIZE, WATER_LEVEL, sampleTerrainHeight, getRoadFactor
+  WORLD_SIZE, WATER_LEVEL, sampleTerrainHeight, sampleTerrainNormal, getRoadFactor
 } from '../../shared/terrain.js';
 import { generateWorld, resolvePlayerCollisions, raycastColliders } from '../../shared/world.js';
 import { WEAPONS, SCOPES, MEDS } from '../../shared/weapons.js';
@@ -10,6 +10,7 @@ import { VFXManager } from './vfx.js';
 import { UIController } from './ui.js';
 import {
   buildEnvironmentMeshes, createSoldierRig, createWeaponMesh,
+  preloadGLBAssets, getLoadedGLB, updateFoliageWind,
   createVehicleMesh, createPlaneMesh, createAirdropCrateMesh,
   createLootMesh, createDeathCrateMesh
 } from './models.js';
@@ -33,7 +34,8 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.08;
+renderer.toneMappingExposure = 1.06;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
 document.body.appendChild(renderer.domElement);
 
 // Procedural PBR CanvasTexture helpers
@@ -72,21 +74,72 @@ function makeBrickTex() {
   return tex;
 }
 
-// Gradient Sky Dome
-const skyCanvas = document.createElement('canvas');
-skyCanvas.width = 16; skyCanvas.height = 256;
-const sg = skyCanvas.getContext('2d');
-const grad = sg.createLinearGradient(0, 0, 0, 256);
-grad.addColorStop(0.0, '#1d4e89');
-grad.addColorStop(0.45, '#5b92c2');
-grad.addColorStop(0.75, '#b8d0e0');
-grad.addColorStop(1.0, '#e5d5b7');
-sg.fillStyle = grad;
-sg.fillRect(0, 0, 16, 256);
-scene.add(new THREE.Mesh(
-  new THREE.SphereGeometry(330, 24, 16),
-  new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(skyCanvas), side: THREE.BackSide, fog: false })
-));
+// Procedural Atmospheric Sky Dome (Rayleigh/Mie scattering + solar disc)
+const SUN_DIR = new THREE.Vector3(85, 135, 65).normalize();
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  uniforms: {
+    uSunDir: { value: SUN_DIR },
+    uZenithColor: { value: new THREE.Color(0x1f528d) },
+    uHorizonColor: { value: new THREE.Color(0xb2cddb) },
+    uGroundColor: { value: new THREE.Color(0x7c7e6f) },
+    uSunColor: { value: new THREE.Color(0xfff4d6) }
+  },
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(position);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir;
+    uniform vec3 uZenithColor;
+    uniform vec3 uHorizonColor;
+    uniform vec3 uGroundColor;
+    uniform vec3 uSunColor;
+    varying vec3 vWorldDir;
+    void main() {
+      vec3 dir = normalize(vWorldDir);
+      float h = clamp(dir.y, -1.0, 1.0);
+      float upMix = pow(max(h, 0.0), 0.58);
+      vec3 sky = mix(uHorizonColor, uZenithColor, upMix);
+      if (h < 0.0) {
+        sky = mix(uHorizonColor, uGroundColor, clamp(-h * 3.0, 0.0, 1.0));
+      }
+      float sunAmt = max(dot(dir, uSunDir), 0.0);
+      float mieHalo = pow(sunAmt, 12.0) * 0.28 + pow(sunAmt, 128.0) * 0.45;
+      float sunDisc = smoothstep(0.9985, 0.9996, sunAmt) * 2.2;
+      sky += uSunColor * (mieHalo + sunDisc);
+      gl_FragColor = vec4(sky, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(340, 28, 18), skyMat));
+
+// Procedural PMREM environment map for crisp metallic speculars on rifles, scopes & vehicles
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  envScene.add(new THREE.Mesh(
+    new THREE.SphereGeometry(10, 16, 10),
+    new THREE.MeshBasicMaterial({ color: 0x99bcd4, side: THREE.BackSide })
+  ));
+  const groundBounce = new THREE.Mesh(
+    new THREE.PlaneGeometry(24, 24),
+    new THREE.MeshBasicMaterial({ color: 0x565c42, side: THREE.DoubleSide })
+  );
+  groundBounce.rotation.x = -Math.PI * 0.5;
+  groundBounce.position.y = -2;
+  envScene.add(groundBounce);
+  const envRT = pmrem.fromScene(envScene, 0.04);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 0.48;
+  pmrem.dispose();
+}
 
 // Lights
 window.addEventListener('resize', () => {
@@ -100,28 +153,60 @@ const sun = new THREE.DirectionalLight(0xfff1d0, 1.25);
 sun.position.set(85, 135, 65);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.camera.near = 20;
-sun.shadow.camera.far = 320;
-sun.shadow.camera.left = -120;
-sun.shadow.camera.right = 120;
-sun.shadow.camera.top = 120;
-sun.shadow.camera.bottom = -120;
+sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.035;
+const SHADOW_HALF = 85;
+const SHADOW_RES = 2048;
+sun.shadow.camera.near = 10;
+sun.shadow.camera.far = 260;
+sun.shadow.camera.left = -SHADOW_HALF;
+sun.shadow.camera.right = SHADOW_HALF;
+sun.shadow.camera.top = SHADOW_HALF;
+sun.shadow.camera.bottom = -SHADOW_HALF;
 scene.add(sun);
+scene.add(sun.target);
+
+// Pre-allocated scratch objects (zero GC pressure in loop)
+const _scratchColor = new THREE.Color();
+const _shadowOffset = SUN_DIR.clone().multiplyScalar(110);
+function updateSunShadowSnap(focusX, focusZ) {
+  const texelWorld = (SHADOW_HALF * 2) / SHADOW_RES;
+  const sx = Math.floor(focusX / texelWorld) * texelWorld;
+  const sz = Math.floor(focusZ / texelWorld) * texelWorld;
+  sun.target.position.set(sx, 0, sz);
+  sun.position.set(sx + _shadowOffset.x, _shadowOffset.y, sz + _shadowOffset.z);
+  sun.target.updateMatrixWorld();
+}
 
 // ===== VERTEX-COLORED ERANGEL TERRAIN =====
 
 const craters = [];
 const terGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 96, 96);
 terGeo.rotateX(-Math.PI / 2);
-const terMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0.02 });
+const terDetailTex = makeNoiseTex('#e8e8e4', '#c9cbbd', '#ffffff', 128, 28);
+const terMat = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  map: terDetailTex,
+  roughness: 0.94,
+  metalness: 0.02
+});
 const terrain = new THREE.Mesh(terGeo, terMat);
 terrain.receiveShadow = true;
 scene.add(terrain);
 
+const BIOME_WET_SAND   = new THREE.Color(0x7a7158);
+const BIOME_DRY_SAND   = new THREE.Color(0xc4b383);
+const BIOME_GRASS_DARK = new THREE.Color(0x4b6330);
+const BIOME_GRASS_WARM = new THREE.Color(0x6e7d40);
+const BIOME_ROAD       = new THREE.Color(0x887d68);
+const BIOME_ROAD_RUT   = new THREE.Color(0x6b6456);
+const BIOME_CLIFF      = new THREE.Color(0x696d65);
+const BIOME_SCORCH     = new THREE.Color(0x2d2926);
+
 function rebuildTerrain() {
   const pa = terGeo.attributes.position;
   const colors = new Float32Array(pa.count * 3);
-  const c = new THREE.Color();
+  const c = _scratchColor;
 
   for (let i = 0; i < pa.count; i++) {
     const x = pa.getX(i);
@@ -129,19 +214,43 @@ function rebuildTerrain() {
     const y = sampleTerrainHeight(x, z, craters);
     pa.setY(i, y);
 
+    const nrm = sampleTerrainNormal(x, z, craters);
+    const slope = 1.0 - Math.max(0, nrm.y); // 0 flat, >0.22 steep cliff
     const road = getRoadFactor(x, z);
-    if (road > 0.15 && y > WATER_LEVEL + 0.35) {
-      c.setHex(0x8e836e).lerp(new THREE.Color(0x6e6858), road * 0.55);
-    } else if (y < WATER_LEVEL - 0.1) {
-      c.setHex(0x6a634b);
-    } else if (y < WATER_LEVEL + 1.0) {
-      c.setHex(0xc2b280); // beach sand
-    } else if (y > 8.5) {
-      c.setHex(0x6e7366); // rocky ridge
+
+    // Base meadow / coastal biomes
+    if (y < WATER_LEVEL - 0.15) {
+      c.copy(BIOME_WET_SAND);
+    } else if (y < WATER_LEVEL + 0.95) {
+      const t = Math.max(0, Math.min(1, (y - (WATER_LEVEL - 0.15)) / 1.1));
+      c.copy(BIOME_WET_SAND).lerp(BIOME_DRY_SAND, t);
     } else {
-      const n = Math.sin(x * 0.07) * Math.cos(z * 0.07) * 0.5 + 0.5;
-      c.setHex(0x4f6632).lerp(new THREE.Color(0x6d7c40), n);
+      const n = Math.sin(x * 0.068) * Math.cos(z * 0.072) * 0.5 + 0.5;
+      c.copy(BIOME_GRASS_DARK).lerp(BIOME_GRASS_WARM, n);
+      // Blend rocky cliff on steep slopes or high ridges
+      const rockT = Math.max(
+        Math.min(1, Math.max(0, (slope - 0.14) / 0.22)),
+        Math.min(1, Math.max(0, (y - 8.2) / 4.2))
+      );
+      if (rockT > 0) c.lerp(BIOME_CLIFF, rockT);
     }
+
+    // Worn dirt roads
+    if (road > 0.08 && y > WATER_LEVEL + 0.35) {
+      const roadShade = BIOME_ROAD.clone().lerp(BIOME_ROAD_RUT, road * 0.45);
+      c.lerp(roadShade, Math.min(1, road * 1.15));
+    }
+
+    // Scorched blast craters
+    for (let k = 0; k < craters.length; k++) {
+      const cr = craters[k];
+      const d = Math.hypot(x - cr.x, z - cr.z);
+      if (d < cr.r * 1.15) {
+        const scorchT = Math.pow(Math.max(0, 1 - d / (cr.r * 1.15)), 1.4);
+        c.lerp(BIOME_SCORCH, scorchT * 0.85);
+      }
+    }
+
     colors[i * 3] = c.r;
     colors[i * 3 + 1] = c.g;
     colors[i * 3 + 2] = c.b;
@@ -178,7 +287,20 @@ for (let i = 0; i < 16; i++) {
 scene.add(cloudGroup);
 
 // Build Erangel structures, trees, rocks, containers
-buildEnvironmentMeshes(scene, world);
+const envGroupRef = buildEnvironmentMeshes(scene, world);
+preloadGLBAssets((loaded) => {
+  if (loaded.includes('map')) {
+    const mg = getLoadedGLB('map');
+    if (mg) envGroupRef.add(mg.clone(true));
+  }
+  if (loaded.includes('terrain')) {
+    const tg = getLoadedGLB('terrain');
+    if (tg) {
+      terrain.visible = false;
+      scene.add(tg.clone(true));
+    }
+  }
+});
 
 // Blue Zone electric wall cylinder
 const blueZoneWall = new THREE.Mesh(
@@ -224,7 +346,6 @@ scene.add(localRig.root);
 const fppGunPivot = new THREE.Group();
 fppGunPivot.position.set(0.24, -0.22, -0.44);
 camera.add(fppGunPivot);
-scene.add(camera);
 let fppGunId = null;
 let fppGunMesh = null;
 function syncFppWeapon(id) {
@@ -951,6 +1072,28 @@ socket.on('snapshot', snap => {
   }
 });
 
+
+// ===== F3 DEBUG OVERLAY (FPS / Draw Calls / Triangles / Ping / XYZ) =====
+const dbgEl = document.createElement('div');
+dbgEl.id = 'debugOverlay';
+dbgEl.style.cssText = 'position:fixed;top:12px;left:12px;z-index:60;display:none;background:rgba(10,14,13,0.78);border:1px solid rgba(255,255,255,0.2);padding:8px 12px;font:12px/1.45 monospace;color:#d9f99d;pointer-events:none;white-space:pre;';
+document.body.appendChild(dbgEl);
+let debugVisible = false;
+let dbgAccum = 0, dbgFrames = 0, lastPingMs = -1;
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'F3') {
+    e.preventDefault();
+    debugVisible = !debugVisible;
+    dbgEl.style.display = debugVisible ? 'block' : 'none';
+  }
+});
+// Measure Socket.IO RTT cleanly
+setInterval(() => {
+  if (!socket.connected) return;
+  const t0 = performance.now();
+  socket.emit('pingCheck', t0, () => { lastPingMs = Math.round(performance.now() - t0); });
+}, 2000);
+
 // ===== MAIN GAME LOOP =====
 let lastTime = performance.now();
 function loop(now) {
@@ -965,6 +1108,7 @@ function loop(now) {
     if (cg.position.x > 210) cg.position.x = -210;
   });
   waterMesh.position.y = WATER_LEVEL + Math.sin(gameTime * 1.4) * 0.06;
+  updateFoliageWind(gameTime);
 
   // Gently bob loot items
   for (const [, m] of lootMeshes) {
@@ -992,6 +1136,7 @@ function loop(now) {
     const a = gameTime * 0.11;
     camera.position.set(Math.cos(a) * 68, 28 + Math.sin(a * 0.7) * 5, Math.sin(a) * 68);
     camera.lookAt(0, 4, 0);
+    updateSunShadowSnap(0, 0);
     localRig.root.visible = false;
     fppGunPivot.visible = false;
     renderer.render(scene, camera);
@@ -1235,14 +1380,26 @@ function loop(now) {
     redZone: redZoneState, airdrops: airdropsState
   });
 
+  updateSunShadowSnap(player.x || 0, player.z || 0);
   renderer.render(scene, camera);
   vfx.update(dt, camera);
+
+  if (debugVisible) {
+    dbgAccum += dt;
+    dbgFrames++;
+    if (dbgAccum >= 0.25) {
+      const fps = Math.round(dbgFrames / dbgAccum);
+      const info = renderer.info;
+      dbgEl.textContent =
+        `FPS: ${fps}  (${(dbgAccum / dbgFrames * 1000).toFixed(1)} ms)\n` +
+        `Draw calls: ${info.render.calls}  |  Tris: ${info.render.triangles.toLocaleString()}\n` +
+        `Geometries: ${info.memory.geometries}  |  Textures: ${info.memory.textures}\n` +
+        `Ping: ${lastPingMs >= 0 ? lastPingMs + ' ms' : '--'}\n` +
+        `Pos: ${player.x.toFixed(1)}, ${player.y.toFixed(1)}, ${player.z.toFixed(1)}`;
+      dbgAccum = 0;
+      dbgFrames = 0;
+    }
+  }
 }
 
 requestAnimationFrame(loop);
-
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});

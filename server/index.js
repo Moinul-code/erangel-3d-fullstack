@@ -709,6 +709,7 @@ function spawnAirdropLoot(drop) {
 
 // ===== Socket.IO Handlers =====
 io.on('connection', socket => {
+  socket.on('pingCheck', (_t, cb) => { if (typeof cb === 'function') cb(); });
   socket.emit('hello', {
     phase: match.phase,
     joltWasmReady: physics.ready,

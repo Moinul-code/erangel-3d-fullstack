@@ -1,5 +1,96 @@
 // Procedural 3D Models for ERANGEL-3D (buildings, containers, vehicles, soldiers, weapons, planes, loot, crates)
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { WORLD_HALF, WATER_LEVEL, sampleTerrainHeight, getRoadFactor } from '../../shared/terrain.js';
+
+const gltfLoader = new GLTFLoader();
+const GLB_CACHE = new Map();
+const GLB_SLOTS = [
+  'map', 'terrain', 'soldier',
+  'm416', 'akm', 'ump45', 'vector', 'kar98k', 'm24', 'awm', 'p92',
+  'uaz', 'buggy'
+];
+let glbPreloadPromise = null;
+
+// Shared wind shader uniform for grass & tree foliage
+export const FOLIAGE_WIND = { uTime: { value: 0 } };
+
+export function updateFoliageWind(timeSec) {
+  FOLIAGE_WIND.uTime.value = timeSec;
+}
+
+function attachWindSway(mat, amp = 0.09, freq = 1.65) {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = FOLIAGE_WIND.uTime;
+    shader.vertexShader = 'uniform float uWindTime;\n' + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+       float hMask = clamp((transformed.y) * 0.45, 0.0, 1.0);
+       #ifdef USE_INSTANCING
+         float phase = instanceMatrix[3][0] * 0.17 + instanceMatrix[3][2] * 0.13;
+       #else
+         float phase = modelMatrix[3][0] * 0.17 + modelMatrix[3][2] * 0.13;
+       #endif
+       float gust = sin(uWindTime * ${freq.toFixed(2)} + phase) + sin(uWindTime * ${(freq * 0.47).toFixed(2)} + phase * 1.9) * 0.4;
+       transformed.x += gust * ${amp.toFixed(3)} * hMask;
+       transformed.z += gust * ${(amp * 0.55).toFixed(3)} * hMask;`
+    );
+  };
+  return mat;
+}
+
+async function tryLoadGLB(key) {
+  const url = `/assets/${key}.glb`;
+  try {
+    const res = await fetch(url, { method: 'HEAD' });
+    if (!res.ok) return null;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('text/html')) return null; // Vite SPA fallback guard
+    const gltf = await gltfLoader.loadAsync(url);
+    gltf.scene.traverse((obj) => {
+      if (obj.isMesh) {
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+      }
+    });
+    GLB_CACHE.set(key, gltf.scene);
+    return gltf.scene;
+  } catch {
+    return null;
+  }
+}
+
+export function preloadGLBAssets(onReady) {
+  if (!glbPreloadPromise) {
+    glbPreloadPromise = Promise.all(GLB_SLOTS.map(tryLoadGLB)).then(() => {
+      const loaded = Array.from(GLB_CACHE.keys());
+      if (loaded.length) console.info('[ERANGEL-3D] Loaded optional GLB assets:', loaded);
+      if (onReady) onReady(loaded);
+      return loaded;
+    });
+  }
+  return glbPreloadPromise;
+}
+
+export function getLoadedGLB(key) {
+  return GLB_CACHE.get(key) || null;
+}
+
+function fitGLBToTarget(sceneObj, targetAxis = 'length', targetSize = 1.0) {
+  const clone = sceneObj.clone(true);
+  const box = new THREE.Box3().setFromObject(clone);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+  const dim = targetAxis === 'height' ? size.y : Math.max(size.x, size.z, 0.001);
+  const scale = targetSize / Math.max(dim, 0.001);
+  clone.scale.setScalar(scale);
+  clone.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+  return clone;
+}
+
 
 const MATS = {
   wallPlaster: new THREE.MeshStandardMaterial({ color: 0xd6cab3, roughness: 0.92 }),
@@ -15,8 +106,8 @@ const MATS = {
   sandbag:     new THREE.MeshStandardMaterial({ color: 0xa8946e, roughness: 0.96 }),
   concrete:    new THREE.MeshStandardMaterial({ color: 0x868c92, roughness: 0.88 }),
   trunk:       new THREE.MeshStandardMaterial({ color: 0x5a402a, roughness: 0.96 }),
-  pineLeaf:    new THREE.MeshStandardMaterial({ color: 0x2d4c2d, roughness: 0.90 }),
-  broadLeaf:   new THREE.MeshStandardMaterial({ color: 0x456b32, roughness: 0.88 }),
+  pineLeaf:    attachWindSway(new THREE.MeshStandardMaterial({ color: 0x2d4c2d, roughness: 0.90 }), 0.06, 1.35),
+  broadLeaf:   attachWindSway(new THREE.MeshStandardMaterial({ color: 0x456b32, roughness: 0.88 }), 0.09, 1.55),
   rock:        new THREE.MeshStandardMaterial({ color: 0x707476, roughness: 0.95 })
 };
 
@@ -107,51 +198,133 @@ export function buildEnvironmentMeshes(scene, world) {
     envGroup.add(m);
   }
 
-  // 4. Boulder Rocks
-  const rockGeo = new THREE.DodecahedronGeometry(1, 0);
-  for (const r of world.rocks) {
-    const m = new THREE.Mesh(rockGeo, MATS.rock);
-    m.scale.set(r.r, r.h * 0.72, r.r * 0.9);
-    m.rotation.set(0.2, r.rot, 0.1);
-    m.position.set(r.x, r.y + r.h * 0.34, r.z);
-    m.castShadow = true;
-    m.receiveShadow = true;
-    envGroup.add(m);
+  // 4. Boulder Rocks (InstancedMesh: 1 draw call)
+  const dummy = new THREE.Object3D();
+  const colorScratch = new THREE.Color();
+  if (world.rocks.length) {
+    const rockGeo = new THREE.DodecahedronGeometry(1, 0);
+    const rockInst = new THREE.InstancedMesh(rockGeo, MATS.rock, world.rocks.length);
+    rockInst.castShadow = true;
+    rockInst.receiveShadow = true;
+    for (let i = 0; i < world.rocks.length; i++) {
+      const r = world.rocks[i];
+      dummy.position.set(r.x, r.y + r.h * 0.34, r.z);
+      dummy.rotation.set(0.2, r.rot, 0.1);
+      dummy.scale.set(r.r, r.h * 0.72, r.r * 0.9);
+      dummy.updateMatrix();
+      rockInst.setMatrixAt(i, dummy.matrix);
+      const shade = 0.86 + ((i * 37) % 100) / 350;
+      colorScratch.setRGB(shade, shade * 1.01, shade * 0.99);
+      rockInst.setColorAt(i, colorScratch);
+    }
+    rockInst.instanceMatrix.needsUpdate = true;
+    if (rockInst.instanceColor) rockInst.instanceColor.needsUpdate = true;
+    envGroup.add(rockInst);
   }
 
-  // 5. Pine & Broadleaf Trees (grouped efficiently)
-  const trunkGeo = new THREE.CylinderGeometry(0.18, 0.30, 3.6, 6);
-  const pineConeGeo = new THREE.ConeGeometry(1.9, 4.4, 7);
-  const broadGeo = new THREE.IcosahedronGeometry(2.1, 1);
+  // 5. Pine & Broadleaf Trees (InstancedMesh: 3 draw calls total)
+  const pineTrees = world.trees.filter((t) => t.kind === 'pine');
+  const broadTrees = world.trees.filter((t) => t.kind !== 'pine');
 
-  for (const t of world.trees) {
-    const g = new THREE.Group();
-    g.position.set(t.x, t.y, t.z);
-    g.scale.setScalar(t.scale);
-    g.rotation.y = t.rot;
-
-    const trunk = new THREE.Mesh(trunkGeo, MATS.trunk);
-    trunk.position.y = 1.75;
-    trunk.castShadow = true;
-    g.add(trunk);
-
-    if (t.kind === 'pine') {
-      const c1 = new THREE.Mesh(pineConeGeo, MATS.pineLeaf);
-      c1.position.y = 4.1;
-      c1.castShadow = true;
-      const c2 = new THREE.Mesh(pineConeGeo, MATS.pineLeaf);
-      c2.position.y = 5.9;
-      c2.scale.setScalar(0.72);
-      c2.castShadow = true;
-      g.add(c1, c2);
-    } else {
-      const crown = new THREE.Mesh(broadGeo, MATS.broadLeaf);
-      crown.position.y = 4.4;
-      crown.scale.set(1.0, 0.82, 1.0);
-      crown.castShadow = true;
-      g.add(crown);
+  if (world.trees.length) {
+    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.30, 3.6, 6);
+    const trunkInst = new THREE.InstancedMesh(trunkGeo, MATS.trunk, world.trees.length);
+    trunkInst.castShadow = true;
+    trunkInst.receiveShadow = true;
+    for (let i = 0; i < world.trees.length; i++) {
+      const t = world.trees[i];
+      dummy.position.set(t.x, t.y + 1.75 * t.scale, t.z);
+      dummy.rotation.set(0, t.rot, 0);
+      dummy.scale.setScalar(t.scale);
+      dummy.updateMatrix();
+      trunkInst.setMatrixAt(i, dummy.matrix);
     }
-    envGroup.add(g);
+    trunkInst.instanceMatrix.needsUpdate = true;
+    envGroup.add(trunkInst);
+  }
+
+  if (pineTrees.length) {
+    const pineConeGeo = new THREE.ConeGeometry(1.9, 4.4, 7);
+    const pineInst = new THREE.InstancedMesh(pineConeGeo, MATS.pineLeaf, pineTrees.length * 2);
+    pineInst.castShadow = true;
+    pineInst.receiveShadow = true;
+    for (let i = 0; i < pineTrees.length; i++) {
+      const t = pineTrees[i];
+      dummy.position.set(t.x, t.y + 4.1 * t.scale, t.z);
+      dummy.rotation.set(0, t.rot, 0);
+      dummy.scale.setScalar(t.scale);
+      dummy.updateMatrix();
+      pineInst.setMatrixAt(i * 2, dummy.matrix);
+
+      dummy.position.set(t.x, t.y + 5.9 * t.scale, t.z);
+      dummy.rotation.set(0, t.rot + 0.65, 0);
+      dummy.scale.setScalar(t.scale * 0.72);
+      dummy.updateMatrix();
+      pineInst.setMatrixAt(i * 2 + 1, dummy.matrix);
+    }
+    pineInst.instanceMatrix.needsUpdate = true;
+    envGroup.add(pineInst);
+  }
+
+  if (broadTrees.length) {
+    const broadGeo = new THREE.IcosahedronGeometry(2.1, 1);
+    const broadInst = new THREE.InstancedMesh(broadGeo, MATS.broadLeaf, broadTrees.length);
+    broadInst.castShadow = true;
+    broadInst.receiveShadow = true;
+    for (let i = 0; i < broadTrees.length; i++) {
+      const t = broadTrees[i];
+      dummy.position.set(t.x, t.y + 4.4 * t.scale, t.z);
+      dummy.rotation.set(0, t.rot, 0);
+      dummy.scale.set(t.scale, t.scale * 0.82, t.scale);
+      dummy.updateMatrix();
+      broadInst.setMatrixAt(i, dummy.matrix);
+    }
+    broadInst.instanceMatrix.needsUpdate = true;
+    envGroup.add(broadInst);
+  }
+
+  // 6. Instanced Wind-Swaying Grass Tufts (1 draw call)
+  const grassGeo = new THREE.ConeGeometry(0.18, 0.75, 4);
+  grassGeo.translate(0, 0.37, 0);
+  const grassMat = attachWindSway(
+    new THREE.MeshStandardMaterial({ color: 0x5c7538, roughness: 0.94, metalness: 0.0 }),
+    0.11,
+    1.85
+  );
+  const grassPts = [];
+  let seed = 4219;
+  const rng = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let i = 0; i < 1600 && grassPts.length < 750; i++) {
+    const gx = (rng() * 2 - 1) * (WORLD_HALF * 0.82);
+    const gz = (rng() * 2 - 1) * (WORLD_HALF * 0.82);
+    const gy = sampleTerrainHeight(gx, gz, []);
+    if (gy < WATER_LEVEL + 1.05 || gy > 9.5) continue;
+    if (getRoadFactor(gx, gz) > 0.18) continue;
+    grassPts.push({ x: gx, y: gy - 0.05, z: gz, s: 0.75 + rng() * 0.85, r: rng() * Math.PI * 2 });
+  }
+  if (grassPts.length) {
+    const grassInst = new THREE.InstancedMesh(grassGeo, grassMat, grassPts.length);
+    grassInst.receiveShadow = true;
+    for (let i = 0; i < grassPts.length; i++) {
+      const p = grassPts[i];
+      dummy.position.set(p.x, p.y, p.z);
+      dummy.rotation.set(0, p.r, 0);
+      dummy.scale.set(p.s, p.s, p.s);
+      dummy.updateMatrix();
+      grassInst.setMatrixAt(i, dummy.matrix);
+      const tint = 0.84 + rng() * 0.28;
+      colorScratch.setRGB(0.88 * tint, 1.02 * tint, 0.74 * tint);
+      grassInst.setColorAt(i, colorScratch);
+    }
+    grassInst.instanceMatrix.needsUpdate = true;
+    if (grassInst.instanceColor) grassInst.instanceColor.needsUpdate = true;
+    envGroup.add(grassInst);
+  }
+
+  // Optional custom map.glb overlay if dropped into client/public/assets/map.glb
+  const mapGLB = getLoadedGLB('map');
+  if (mapGLB) {
+    envGroup.add(mapGLB.clone(true));
   }
 
   scene.add(envGroup);
@@ -160,6 +333,12 @@ export function buildEnvironmentMeshes(scene, world) {
 
 export function createWeaponMesh(weaponId = 'm416') {
   const g = new THREE.Group();
+  const glb = getLoadedGLB(weaponId);
+  if (glb) {
+    const targetLen = { p92: 0.24, vector: 0.55, ump45: 0.62, m416: 0.78, akm: 0.82, kar98k: 1.05, m24: 1.08, awm: 1.12 }[weaponId] || 0.75;
+    g.add(fitGLBToTarget(glb, 'length', targetLen));
+    return g;
+  }
   const dark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.55 });
   const wood = new THREE.MeshStandardMaterial({ color: 0x6b3e22, roughness: 0.78 });
   const olive = new THREE.MeshStandardMaterial({ color: 0x455a2c, roughness: 0.55, metalness: 0.2 });
